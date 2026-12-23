@@ -1,6 +1,6 @@
 # Game Signaling Server
 
-HTTPS and WebSocket signaling for games with one host and up to eight guests. The service reserves room slots and forwards WebRTC offers, answers, and ICE candidates. The game clients establish their data channels and configure STUN and TURN.
+HTTPS and WebSocket signaling for games with one host and any number of guests. The service reserves room slots and forwards WebRTC offers, answers, and ICE candidates. The game clients establish their data channels and configure STUN and TURN.
 
 ## Run locally
 
@@ -27,7 +27,19 @@ The room list includes unexpired rooms with an unreserved guest slot. `hostConne
 
 The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Guests can choose a code from the list or enter a code shared by the host. Keep each role token in the client that received it. A room with all sockets closed expires after ten minutes. A join request for a full room returns `409`.
 
-`POST /rooms` creates a one-guest room using the original protocol below. To opt in to routed signaling, use `POST /rooms?maxGuests=N` with `N` between 1 and 8. The create response includes `maxGuests`, and each guest join response includes an opaque `peerId`. Routed rooms appear in the list while their host WebSocket is open and capacity remains, with `maxGuests` and `guestCount` fields. An HTTP guest reservation expires after 30 seconds if its WebSocket never opens. After it opens, the slot stays reserved until the host releases it or the room expires.
+| Room creation request | Guest capacity | Signaling |
+| --- | --- | --- |
+| `POST /rooms` | One guest | Original protocol |
+| `POST /rooms?maxGuests=0` | Unlimited | Routed |
+| `POST /rooms?maxGuests=N` | Exactly `N` slots for guests | Routed |
+
+Use a single decimal integer for `maxGuests` with no leading zeroes. Positive values through JavaScript's largest safe integer are accepted. The host occupies a separate slot.
+
+Routed rooms report `maxGuests` in the create and list responses. Each routed guest join response includes an opaque `peerId`. Unlimited rooms include both `"maxGuests": 0` and `"unlimited": true` in create, join and list responses. Check the explicit `unlimited` flag to distinguish these rooms from older responses with a missing `maxGuests` field.
+
+Routed rooms appear in the list while the host WebSocket is open and capacity remains. Their `guestCount` includes HTTP reservations and detached guests. An HTTP reservation expires after 30 seconds if its WebSocket never opens. After it opens, the slot stays reserved until the host releases it or the room expires.
+
+Room creation and join requests share a limit of 30 per IP address per minute. This limits how quickly guests behind one address can join. Unlimited rooms still depend on the host's network capacity and the resources available on the server.
 
 ## WebSocket protocol
 
@@ -51,6 +63,7 @@ The host sends an offer once both sockets are ready. The guest applies the offer
 - The host supplies `peerId` alongside `type` and `payload` when sending an offer or ICE candidate. The server routes guest messages to the host and sets the forwarded `peerId` from the authenticated guest token. Each signal forwarded to the guest also includes that guest's `peerId`.
 - After the data channel is ready, a guest can send `{"type":"detach-signaling"}`. The server sends the guest `signaling-detached`, closes only that guest's WebSocket, and sends the host `peer-signaling-detached` with its `peerId`. An ordinary guest WebSocket close sends the host `peer-disconnected` with the same ID. Both leave the guest slot reserved.
 - When the host ends a guest's game session, it sends `{"type":"release-peer","peerId":"<guest ID>"}`. The server revokes that guest's token, frees capacity, and replies `peer-released` with the ID. A still-open guest socket receives `peer-disconnected` before it closes.
+- Each guest socket can send 240 signaling messages per minute. The host shares one socket across guests and gets a separate allowance of 240 messages per minute for each reserved guest. Messages with missing or unknown guest IDs share a single allowance. Exceeding an allowance closes the sender's socket with code `1008`.
 
 ## Railway
 

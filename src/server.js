@@ -15,7 +15,6 @@ const pendingGuestLifetime = 30_000;
 const heartbeatInterval = 15_000;
 const rateWindow = 60_000;
 const maxRooms = 1000;
-const maxGuestsPerRoom = 8;
 const maxRequestClients = 4096;
 const maxRoomRequestsPerWindow = 30;
 const maxMessagesPerWindow = 240;
@@ -44,13 +43,26 @@ function addMember(room, role, now) {
     pendingUntil: room.routed ? now + pendingGuestLifetime : 0,
   };
   room.guests.set(peerId, member);
+  if (room.routed) room.pendingGuests.add(member);
   membersByToken.set(token, member);
   return member;
 }
 
 function releaseGuest(guest) {
+  guest.room.pendingGuests.delete(guest);
   guest.room.guests.delete(guest.peerId);
   membersByToken.delete(guest.token);
+}
+
+function isFull(room) {
+  return room.maxGuests !== 0 && room.guests.size >= room.maxGuests;
+}
+
+function capacityFields(room, role) {
+  if (room.maxGuests === 0) return { maxGuests: 0, unlimited: true };
+  // Keep the original and fixed-capacity join responses unchanged.
+  if (!room.routed || role === 'guest') return {};
+  return { maxGuests: room.maxGuests };
 }
 
 function hasRoomSocket(room) {
@@ -64,8 +76,10 @@ function hasRoomSocket(room) {
 function findRoom(code, now) {
   const room = rooms.get(code);
   if (!room) return undefined;
-  for (const guest of room.guests.values()) {
-    if (guest.pendingUntil && guest.pendingUntil <= now) releaseGuest(guest);
+  // Only the oldest pending reservations can expire on this pass.
+  for (const guest of room.pendingGuests) {
+    if (guest.pendingUntil > now) break;
+    releaseGuest(guest);
   }
   if (room.expiresAt > now || hasRoomSocket(room)) return room;
 
@@ -81,7 +95,9 @@ function createRoom(now, maxGuests, routed) {
     code = Array.from(randomBytes(8), (byte) => alphabet[byte & 31]).join('');
   } while (rooms.has(code));
 
-  const room = { code, host: null, guests: new Map(), maxGuests, routed, expiresAt: now + idleRoomLifetime };
+  const room = {
+    code, host: null, guests: new Map(), pendingGuests: new Set(), maxGuests, routed, expiresAt: now + idleRoomLifetime,
+  };
   rooms.set(code, room);
   return addMember(room, 'host', now);
 }
@@ -129,10 +145,10 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
     const availableRooms = [];
     for (const code of rooms.keys()) {
       const room = findRoom(code, now);
-      if (!room || room.guests.size >= room.maxGuests) continue;
+      if (!room || isFull(room)) continue;
       const hostConnected = room.host.socket?.readyState === WebSocket.OPEN;
       if (room.routed) {
-        if (hostConnected) availableRooms.push({ code, hostConnected, maxGuests: room.maxGuests, guestCount: room.guests.size });
+        if (hostConnected) availableRooms.push({ code, hostConnected, ...capacityFields(room), guestCount: room.guests.size });
       } else {
         availableRooms.push({ code, hostConnected });
       }
@@ -154,26 +170,25 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
     const capacities = url.searchParams.getAll('maxGuests');
     const routed = capacities.length !== 0;
     const maxGuests = routed ? Number(capacities[0]) : 1;
-    if (routed && (capacities.length !== 1 || !/^[1-9]\d*$/.test(capacities[0]) || maxGuests > maxGuestsPerRoom)) {
+    if (routed && (capacities.length !== 1 || !/^(?:0|[1-9]\d*)$/.test(capacities[0]) || !Number.isSafeInteger(maxGuests))) {
       return reply(response, 400, { error: 'invalid-max-guests' });
     }
     if (rooms.size >= maxRooms) return reply(response, 503, { error: 'capacity-reached' });
     const host = createRoom(now, maxGuests, routed);
-    const identity = { code: host.room.code, role: host.role, token: host.token };
-    if (routed) identity.maxGuests = maxGuests;
+    const identity = { code: host.room.code, role: host.role, token: host.token, ...capacityFields(host.room, host.role) };
     return reply(response, 201, identity);
   }
 
   const room = findRoom(join[1].toUpperCase(), now);
   if (!room) return reply(response, 404, { error: 'room-not-found' });
-  if (room.guests.size >= room.maxGuests) return reply(response, 409, { error: 'room-full' });
+  if (isFull(room)) return reply(response, 409, { error: 'room-full' });
   if (room.routed && room.host.socket?.readyState !== WebSocket.OPEN) {
     return reply(response, 409, { error: 'host-offline' });
   }
 
   room.expiresAt = now + idleRoomLifetime;
   const guest = addMember(room, 'guest', now);
-  const identity = { code: room.code, role: guest.role, token: guest.token };
+  const identity = { code: room.code, role: guest.role, token: guest.token, ...capacityFields(room, guest.role) };
   if (room.routed) identity.peerId = guest.peerId;
   return reply(response, 200, identity);
 });
@@ -230,18 +245,31 @@ function handleRoomControl(member, socket, type, peerId) {
   send(socket, { type: 'peer-released', peerId });
 }
 
-function forwardSignal(member, socket, data, isBinary) {
-  if (isBinary) return signalError(socket, 'invalid-message', 'Send the signal as JSON text.');
+function allowSignal(bucket) {
+  const now = Date.now();
+  if (!bucket.signalRate || now >= bucket.signalRate.expiresAt) {
+    bucket.signalRate = { count: 0, expiresAt: now + rateWindow };
+  }
+  return ++bucket.signalRate.count <= maxMessagesPerWindow;
+}
 
+function forwardSignal(member, socket, data, isBinary) {
   let message;
-  try {
-    message = JSON.parse(data.toString('utf8'));
-  } catch {
-    return signalError(socket, 'invalid-message', 'Send the signal as JSON text.');
+  if (!isBinary) {
+    try {
+      message = JSON.parse(data.toString('utf8'));
+    } catch {
+      // Malformed messages also count toward the socket's limit.
+    }
   }
 
   const { type, payload, peerId: targetId } = message ?? {};
   const { room, role } = member;
+  const target = role === 'guest' ? room.host : room.routed ? room.guests.get(targetId) : firstGuest(room);
+  // Give the shared host socket a separate budget per real guest. Unknown IDs share the socket budget.
+  const bucket = room.routed && role === 'host' && target ? target : socket;
+  if (!allowSignal(bucket)) return socket.close(1008, 'Message rate exceeded');
+  if (!message) return signalError(socket, 'invalid-message', 'Send the signal as JSON text.');
   if (room.routed && (type === 'detach-signaling' || type === 'release-peer')) {
     return handleRoomControl(member, socket, type, targetId);
   }
@@ -256,7 +284,6 @@ function forwardSignal(member, socket, data, isBinary) {
     return signalError(socket, 'invalid-peer-id', 'Specify a valid peerId.');
   }
 
-  const target = role === 'guest' ? room.host : room.routed ? room.guests.get(targetId) : firstGuest(room);
   const peerId = room.routed ? (role === 'guest' ? member.peerId : targetId) : undefined;
 
   let json;
@@ -319,28 +346,15 @@ function connectMember(member, socket) {
   }
   member.socket = socket;
   if (member.role === 'guest') {
-    member.pendingUntil = 0;
+    member.room.pendingGuests.delete(member);
     member.detached = false;
   }
   socket.alive = true;
-  let messageCount = 0;
-  let rateResetAt = Date.now() + rateWindow;
-  const messageLimit = member.role === 'host' ? maxMessagesPerWindow * member.room.maxGuests : maxMessagesPerWindow;
 
   socket.on('error', () => socket.terminate());
   socket.on('pong', () => { socket.alive = true; });
   socket.on('message', (data, isBinary) => {
     if (socket.readyState !== WebSocket.OPEN) return;
-    const now = Date.now();
-    if (now >= rateResetAt) {
-      messageCount = 0;
-      rateResetAt = now + rateWindow;
-    }
-    messageCount += 1;
-    if (messageCount > messageLimit) {
-      socket.close(1008, 'Message rate exceeded');
-      return;
-    }
     forwardSignal(member, socket, data, isBinary);
   });
   socket.on('close', () => notifyDisconnection(member, socket));

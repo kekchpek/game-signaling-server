@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { on, once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { after, before, test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
@@ -12,7 +12,8 @@ let server;
 let serverExit;
 let baseUrl;
 
-before(async () => {
+// Each test has its own server, including its own per-IP request budget.
+beforeEach(async () => {
   server = spawn(process.execPath, ['src/server.js'], {
     cwd: repository,
     env: { ...process.env, PORT: '0' },
@@ -44,7 +45,7 @@ before(async () => {
   }
 }, { timeout: timeout + 1_000 });
 
-after(async () => {
+afterEach(async () => {
   if (server) {
     server.kill();
     await serverExit;
@@ -73,6 +74,7 @@ async function createRoom(maxGuests) {
   assert.match(room.code, /^[A-Z0-9]+$/);
   assert.ok(room.token);
   assert.equal(room.maxGuests, maxGuests);
+  assert.equal(room.unlimited, maxGuests === 0 ? true : undefined);
   return room;
 }
 
@@ -84,6 +86,8 @@ async function joinRoom(host) {
   assert.equal(guest.code, host.code);
   assert.ok(guest.token);
   assert.notEqual(guest.token, host.token);
+  assert.equal(guest.maxGuests, host.maxGuests === 0 ? 0 : undefined);
+  assert.equal(guest.unlimited, host.unlimited);
   if (host.maxGuests !== undefined) assert.match(guest.peerId, /^[A-Za-z0-9_-]{16}$/);
   return guest;
 }
@@ -342,8 +346,64 @@ test('detaching keeps the guest slot but permits additional guests up to capacit
   assert.deepEqual(await nextMessage(replacement), offer);
 });
 
+test('a routed room with maxGuests=0 stays listed and routes to more than eight guests', { timeout }, async (t) => {
+  const identity = await createRoom(0);
+  const host = await connect(t, identity, false);
+  const lookup = async () => (await listRooms()).find((room) => room.code === identity.code);
+  const listed = { code: identity.code, hostConnected: true, maxGuests: 0, unlimited: true, guestCount: 0 };
+  assert.deepEqual(await lookup(), listed);
+
+  const peers = new Map();
+  for (let i = 0; i < 12; i++) {
+    const guest = await joinRoom(identity);
+    peers.set(guest.peerId, await connect(t, guest, true));
+    assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: guest.peerId });
+  }
+  assert.equal(peers.size, 12);
+  assert.deepEqual(await lookup(), { ...listed, guestCount: peers.size });
+
+  // Together these offers and candidates exceed a single socket's 240-message budget.
+  for (const [peerId, guest] of peers) {
+    const offer = { type: 'offer', peerId, payload: { sdp: peerId } };
+    send(host, offer);
+    assert.deepEqual(await nextMessage(guest), offer);
+    send(guest, { type: 'answer', payload: { sdp: 'answer' } });
+    assert.deepEqual(await nextMessage(host), { type: 'answer', peerId, payload: { sdp: 'answer' } });
+    for (let i = 0; i < 20; i++) {
+      const ice = { type: 'ice-candidate', peerId, payload: { candidate: String(i) } };
+      send(host, ice);
+      assert.deepEqual(await nextMessage(guest), ice);
+    }
+  }
+
+  const [peerId, guest] = peers.entries().next().value;
+  send(host, { type: 'release-peer', peerId });
+  assert.deepEqual(await nextMessage(host), { type: 'peer-released', peerId });
+  assert.deepEqual(await nextMessage(guest), { type: 'peer-disconnected', peerId });
+  assert.deepEqual(await lookup(), { ...listed, guestCount: peers.size - 1 });
+});
+
+test('positive routed capacity above eight is honored and does not inflate signal budgets', { timeout }, async (t) => {
+  const identity = await createRoom(10);
+  const host = await connect(t, identity, false);
+  const guest = await joinRoom(identity);
+  await connect(t, guest, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: guest.peerId });
+  for (let i = 1; i < identity.maxGuests; i++) await joinRoom(identity);
+  assert.equal((await listRooms()).find((room) => room.code === identity.code), undefined);
+  const full = await request(`/rooms/${identity.code}/join`, 'POST');
+  assert.equal(full.status, 409);
+  assert.deepEqual(await full.json(), { error: 'room-full' });
+
+  const closed = once(host.socket, 'close');
+  for (let i = 0; i < 241; i++) {
+    send(host, { type: 'ice-candidate', peerId: guest.peerId, payload: { candidate: String(i) } });
+  }
+  assert.equal((await closed)[0], 1008);
+});
+
 test('invalid routed room capacities are rejected', { timeout }, async () => {
-  for (const query of ['0', '9', '2.5', '2&maxGuests=3']) {
+  for (const query of ['', '-1', '00', '09', '2.5', '1e3', '9007199254740992', '2&maxGuests=3']) {
     const response = await request(`/rooms?maxGuests=${query}`, 'POST');
     assert.equal(response.status, 400);
     assert.deepEqual(await response.json(), { error: 'invalid-max-guests' });
