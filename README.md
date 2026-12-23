@@ -19,10 +19,13 @@ The server listens on `0.0.0.0` and uses `PORT` (default `3000`).
 | Method and path | Success | Response |
 | --- | --- | --- |
 | `GET /healthz` | `200` | `{ "status": "ok" }` |
+| `GET /rooms` | `200` | `{ "rooms": [{ "code": "<room code>", "hostConnected": true }] }` |
 | `POST /rooms` | `201` | `{ "code": "<room code>", "role": "host", "token": "<host token>" }` |
 | `POST /rooms/{code}/join` | `200` | `{ "code": "<room code>", "role": "guest", "token": "<guest token>" }` |
 
-The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Share the code with the guest and keep each role token in the client that received it. A reserved guest slot belongs to that token for the lifetime of the room. A room with both sockets closed expires after ten minutes. Keep the token to reconnect to the same slot. A second guest request returns `409`.
+The room list includes unexpired rooms with an unreserved guest slot. `hostConnected` tells the client whether the host WebSocket is open. The list exposes room codes and host connection status. Each participant receives a separate token only when creating or joining a room.
+
+The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Guests can choose a code from the list or enter a code shared by the host. Keep each role token in the client that received it. A reserved guest slot belongs to that token for the lifetime of the room. A room with both sockets closed expires after ten minutes. Keep the token to reconnect to the same slot. A second guest request returns `409`.
 
 ## WebSocket protocol
 

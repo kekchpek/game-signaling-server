@@ -55,6 +55,15 @@ function request(path, method = 'GET') {
   return fetch(new URL(path, baseUrl), { method, signal: AbortSignal.timeout(timeout) });
 }
 
+async function listRooms() {
+  const response = await request('/rooms');
+  assert.equal(response.status, 200);
+  const listing = await response.json();
+  assert.deepEqual(Object.keys(listing), ['rooms']);
+  assert.ok(Array.isArray(listing.rooms));
+  return listing.rooms;
+}
+
 async function createRoom() {
   const response = await request('/rooms', 'POST');
   assert.equal(response.status, 201);
@@ -137,6 +146,27 @@ test('health check and room reservations enforce the two player slots', { timeou
   await connect(t, host, false);
   const duplicateSocket = openSocket(t, host.token);
   await assert.rejects(once(duplicateSocket, 'open'), /Unexpected server response: 409/);
+});
+
+test('the room list reflects host connection and guest reservation without exposing tokens', { timeout }, async (t) => {
+  const host = await createRoom();
+  const otherHost = await createRoom();
+  const waitingHost = { code: host.code, hostConnected: false };
+  const otherRoom = { code: otherHost.code, hostConnected: false };
+
+  let rooms = await listRooms();
+  assert.deepEqual(rooms.find((room) => room.code === host.code), waitingHost);
+  assert.deepEqual(rooms.find((room) => room.code === otherHost.code), otherRoom);
+
+  await connect(t, host, false);
+  rooms = await listRooms();
+  assert.deepEqual(rooms.find((room) => room.code === host.code), { code: host.code, hostConnected: true });
+  assert.deepEqual(rooms.find((room) => room.code === otherHost.code), otherRoom);
+
+  await joinRoom(host);
+  rooms = await listRooms();
+  assert.equal(rooms.find((room) => room.code === host.code), undefined);
+  assert.deepEqual(rooms.find((room) => room.code === otherHost.code), otherRoom);
 });
 
 test('offer, answer, and ICE reach only the intended room partner', { timeout }, async (t) => {

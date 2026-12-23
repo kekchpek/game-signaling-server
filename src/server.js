@@ -91,6 +91,17 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
   if (request.method === 'GET' && path === '/healthz') {
     return reply(response, 200, { status: 'ok' });
   }
+  if (request.method === 'GET' && path === '/rooms') {
+    const now = Date.now();
+    const availableRooms = [];
+    for (const code of rooms.keys()) {
+      const room = findRoom(code, now);
+      if (!room || room.guest) continue;
+      const hostConnected = room.host.socket?.readyState === WebSocket.OPEN;
+      availableRooms.push({ code, hostConnected });
+    }
+    return reply(response, 200, { rooms: availableRooms });
+  }
 
   const join = joinPath.exec(path ?? '');
   if (request.method !== 'POST' || (path !== '/rooms' && !join)) {
