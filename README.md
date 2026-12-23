@@ -1,0 +1,45 @@
+# Game Signaling Server
+
+HTTPS and WebSocket signaling for two-player game sessions. The service creates a room, reserves one host and one guest, and forwards WebRTC offers, answers, and ICE candidates between them. The game clients establish their data channel and configure STUN and TURN.
+
+## Run locally
+
+Requires Node.js 22 or later.
+
+```sh
+npm ci
+npm test
+npm start
+```
+
+The server listens on `0.0.0.0` and uses `PORT` (default `3000`).
+
+## HTTP API
+
+| Method and path | Success | Response |
+| --- | --- | --- |
+| `GET /healthz` | `200` | `{ "status": "ok" }` |
+| `POST /rooms` | `201` | `{ "code": "<room code>", "role": "host", "token": "<host token>" }` |
+| `POST /rooms/{code}/join` | `200` | `{ "code": "<room code>", "role": "guest", "token": "<guest token>" }` |
+
+The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Share the code with the guest and keep each role token in the client that received it. A reserved guest slot belongs to that token for the lifetime of the room. A room with both sockets closed expires after ten minutes. Keep the token to reconnect to the same slot. A second guest request returns `409`.
+
+## WebSocket protocol
+
+Connect to `wss://<domain>/signal` with `Authorization: Bearer <token>` if your WebSocket client supports custom headers. Browser clients can use `/signal?token=<token>`. Duplicate active connections for the same token are rejected with HTTP `409`.
+
+The service sends `{"type":"ready","role":"host","peerConnected":false}` on successful connection. The `role` and `peerConnected` fields describe the caller and the other slot. The service sends `{"type":"peer-connected"}` and `{"type":"peer-disconnected"}` when the other slot connects or disconnects.
+
+| Message type | Sender | `payload` example |
+| --- | --- | --- |
+| `offer` | Host | `{ "type": "offer", "sdp": "…" }` |
+| `answer` | Guest | `{ "type": "answer", "sdp": "…" }` |
+| `ice-candidate` | Either | `{ "candidate": "…", "sdpMid": "0", "sdpMLineIndex": 0 }` |
+
+Send a text frame with a JSON object containing `type` and `payload`. The server validates the message type and sender role, then forwards the payload to the other slot. A protocol error has `type: "error"`, `code`, and `message`. The error code `peer-unavailable` means the other socket is absent. The service holds no queued signals for disconnected peers.
+
+The host sends an offer once both sockets are ready, either through `ready.peerConnected` or `peer-connected`. The guest applies the offer and returns an answer. On each side, apply remote ICE candidates after setting the remote description. If signaling reconnects and the game channel needs to be re-established, negotiate again with a fresh offer.
+
+## Railway
+
+Deploy the GitHub repository as a Node.js service. Railway uses `npm start` and injects `PORT`. Set the healthcheck to `/healthz` and generate a public domain for HTTPS and WSS. Use one replica because rooms and tokens live in memory. Restarting or replacing the process clears existing rooms. Set up a new room if a later reconnection receives HTTP `401`.
