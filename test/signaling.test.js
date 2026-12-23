@@ -301,7 +301,7 @@ test('detaching keeps the guest slot but permits additional guests up to capacit
   assert.equal(offline.status, 409);
   assert.deepEqual(await offline.json(), { error: 'host-offline' });
 
-  const host = await connect(t, identity, false);
+  let host = await connect(t, identity, false);
   const listed = { code: identity.code, hostConnected: true, maxGuests: 2, guestCount: 0 };
   assert.deepEqual(await lookup(), listed);
   const firstIdentity = await joinRoom(identity);
@@ -311,6 +311,28 @@ test('detaching keeps the guest slot but permits additional guests up to capacit
   send(first, { type: 'detach-signaling' });
   assert.deepEqual(await nextMessage(first), { type: 'signaling-detached', peerId: firstIdentity.peerId });
   assert.equal((await firstClosed)[0], 1000);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-signaling-detached', peerId: firstIdentity.peerId });
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+
+  const hostClosed = once(host.socket, 'close');
+  host.socket.close();
+  await hostClosed;
+  assert.equal(await lookup(), undefined);
+  host = await connect(t, identity, false);
+  const restarted = await connect(t, firstIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: firstIdentity.peerId });
+  const duplicate = openSocket(t, firstIdentity.token);
+  await assert.rejects(once(duplicate, 'open'), /Unexpected server response: 409/);
+  const restartOffer = { type: 'offer', peerId: firstIdentity.peerId, payload: { sdp: 'ICE restart', generation: 1 } };
+  send(host, restartOffer);
+  assert.deepEqual(await nextMessage(restarted), restartOffer);
+  const restartAnswer = { type: 'answer', payload: { sdp: 'restart answer', generation: 1 } };
+  send(restarted, restartAnswer);
+  assert.deepEqual(await nextMessage(host), { ...restartAnswer, peerId: firstIdentity.peerId });
+  const restartedClosed = once(restarted.socket, 'close');
+  send(restarted, { type: 'detach-signaling' });
+  assert.deepEqual(await nextMessage(restarted), { type: 'signaling-detached', peerId: firstIdentity.peerId });
+  assert.equal((await restartedClosed)[0], 1000);
   assert.deepEqual(await nextMessage(host), { type: 'peer-signaling-detached', peerId: firstIdentity.peerId });
   assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
 
