@@ -1,6 +1,6 @@
 # Game Signaling Server
 
-HTTPS and WebSocket signaling for two-player game sessions. The service creates a room, reserves one host and one guest, and forwards WebRTC offers, answers, and ICE candidates between them. The game clients establish their data channel and configure STUN and TURN.
+HTTPS and WebSocket signaling for games with one host and up to eight guests. The service reserves room slots and forwards WebRTC offers, answers, and ICE candidates. The game clients establish their data channels and configure STUN and TURN.
 
 ## Run locally
 
@@ -23,15 +23,17 @@ The server listens on `0.0.0.0` and uses `PORT` (default `3000`).
 | `POST /rooms` | `201` | `{ "code": "<room code>", "role": "host", "token": "<host token>" }` |
 | `POST /rooms/{code}/join` | `200` | `{ "code": "<room code>", "role": "guest", "token": "<guest token>" }` |
 
-The room list includes unexpired rooms with an unreserved guest slot. `hostConnected` tells the client whether the host WebSocket is open. The list exposes room codes and host connection status. Each participant receives a separate token only when creating or joining a room.
+The room list includes unexpired rooms with an unreserved guest slot. `hostConnected` tells the client whether the host WebSocket is open. Each participant receives a separate token only when creating or joining a room.
 
-The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Guests can choose a code from the list or enter a code shared by the host. Keep each role token in the client that received it. A reserved guest slot belongs to that token for the lifetime of the room. A room with both sockets closed expires after ten minutes. Keep the token to reconnect to the same slot. A second guest request returns `409`.
+The POST requests have empty bodies. Room codes are eight characters and case-insensitive. Guests can choose a code from the list or enter a code shared by the host. Keep each role token in the client that received it. A room with all sockets closed expires after ten minutes. A join request for a full room returns `409`.
+
+`POST /rooms` creates a one-guest room using the original protocol below. To opt in to routed signaling, use `POST /rooms?maxGuests=N` with `N` between 1 and 8. The create response includes `maxGuests`, and each guest join response includes an opaque `peerId`. Routed rooms appear in the list while their host WebSocket is open and capacity remains, with `maxGuests` and `guestCount` fields. An HTTP guest reservation expires after 30 seconds if its WebSocket never opens. After it opens, the slot stays reserved until the host releases it or the room expires.
 
 ## WebSocket protocol
 
 Connect to `wss://<domain>/signal` with `Authorization: Bearer <token>` if your WebSocket client supports custom headers. Browser clients can use `/signal?token=<token>`. Duplicate active connections for the same token are rejected with HTTP `409`.
 
-The service sends `{"type":"ready","role":"host","peerConnected":false}` on successful connection. The `role` and `peerConnected` fields describe the caller and the other slot. The service sends `{"type":"peer-connected"}` and `{"type":"peer-disconnected"}` when the other slot connects or disconnects.
+In the original protocol, the service sends `{"type":"ready","role":"host","peerConnected":false}` on successful connection. The `role` and `peerConnected` fields describe the caller and the other slot. The service sends `{"type":"peer-connected"}` and `{"type":"peer-disconnected"}` when the other slot connects or disconnects.
 
 | Message type | Sender | `payload` example |
 | --- | --- | --- |
@@ -41,7 +43,14 @@ The service sends `{"type":"ready","role":"host","peerConnected":false}` on succ
 
 Send a text frame with a JSON object containing `type` and `payload`. The server validates the message type and sender role, then forwards the payload to the other slot. A protocol error has `type: "error"`, `code`, and `message`. The error code `peer-unavailable` means the other socket is absent. The service holds no queued signals for disconnected peers.
 
-The host sends an offer once both sockets are ready, either through `ready.peerConnected` or `peer-connected`. The guest applies the offer and returns an answer. On each side, apply remote ICE candidates after setting the remote description. If signaling reconnects and the game channel needs to be re-established, negotiate again with a fresh offer.
+The host sends an offer once both sockets are ready. The guest applies the offer and returns an answer. On each side, apply remote ICE candidates after setting the remote description. If signaling reconnects and the game channel needs to be re-established, negotiate again with a fresh offer.
+
+### Routed rooms
+
+- The guest receives its `peerId` and host socket status in `ready`. The host receives one `peer-connected` event with a `peerId` per guest, including guests whose sockets are already open when the host connects.
+- The host supplies `peerId` alongside `type` and `payload` when sending an offer or ICE candidate. The server routes guest messages to the host and sets the forwarded `peerId` from the authenticated guest token. Each signal forwarded to the guest also includes that guest's `peerId`.
+- After the data channel is ready, a guest can send `{"type":"detach-signaling"}`. The server sends the guest `signaling-detached`, closes only that guest's WebSocket, and sends the host `peer-signaling-detached` with its `peerId`. An ordinary guest WebSocket close sends the host `peer-disconnected` with the same ID. Both leave the guest slot reserved.
+- When the host ends a guest's game session, it sends `{"type":"release-peer","peerId":"<guest ID>"}`. The server revokes that guest's token, frees capacity, and replies `peer-released` with the ID. A still-open guest socket receives `peer-disconnected` before it closes.
 
 ## Railway
 

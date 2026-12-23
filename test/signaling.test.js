@@ -64,13 +64,15 @@ async function listRooms() {
   return listing.rooms;
 }
 
-async function createRoom() {
-  const response = await request('/rooms', 'POST');
+async function createRoom(maxGuests) {
+  const path = maxGuests === undefined ? '/rooms' : `/rooms?maxGuests=${maxGuests}`;
+  const response = await request(path, 'POST');
   assert.equal(response.status, 201);
   const room = await response.json();
   assert.equal(room.role, 'host');
   assert.match(room.code, /^[A-Z0-9]+$/);
   assert.ok(room.token);
+  assert.equal(room.maxGuests, maxGuests);
   return room;
 }
 
@@ -82,6 +84,7 @@ async function joinRoom(host) {
   assert.equal(guest.code, host.code);
   assert.ok(guest.token);
   assert.notEqual(guest.token, host.token);
+  if (host.maxGuests !== undefined) assert.match(guest.peerId, /^[A-Za-z0-9_-]{16}$/);
   return guest;
 }
 
@@ -105,7 +108,9 @@ async function connect(t, identity, peerConnected) {
   const socket = openSocket(t, identity.token);
   const connection = { socket, messages: on(socket, 'message', { close: ['close'], signal: t.signal }) };
   await once(socket, 'open');
-  assert.deepEqual(await nextMessage(connection), { type: 'ready', role: identity.role, peerConnected });
+  const ready = { type: 'ready', role: identity.role, peerConnected };
+  if (identity.peerId) ready.peerId = identity.peerId;
+  assert.deepEqual(await nextMessage(connection), ready);
   return connection;
 }
 
@@ -113,10 +118,11 @@ function send(connection, message) {
   connection.socket.send(JSON.stringify(message));
 }
 
-async function expectError(connection, code) {
+async function expectError(connection, code, peerId) {
   const result = await nextMessage(connection);
   assert.equal(result.type, 'error');
   assert.equal(result.code, code);
+  if (peerId) assert.equal(result.peerId, peerId);
 }
 
 async function connectRoom(t) {
@@ -230,4 +236,116 @@ test('the guest token can reconnect after disconnection and resume signaling', {
   const updatedOffer = { type: 'offer', payload: { sdp: 'v=0\r\ns=reconnected\r\n' } };
   send(host, updatedOffer);
   assert.deepEqual(await nextMessage(reconnected), updatedOffer);
+});
+
+test('routed rooms isolate signals between guests and use the authenticated guest ID', { timeout }, async (t) => {
+  const hostIdentity = await createRoom(2);
+  const host = await connect(t, hostIdentity, false);
+  const firstIdentity = await joinRoom(hostIdentity);
+  const first = await connect(t, firstIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: firstIdentity.peerId });
+  const secondIdentity = await joinRoom(hostIdentity);
+  const second = await connect(t, secondIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: secondIdentity.peerId });
+  assert.notEqual(firstIdentity.peerId, secondIdentity.peerId);
+
+  const otherHostIdentity = await createRoom(2);
+  const otherHost = await connect(t, otherHostIdentity, false);
+  const otherGuestIdentity = await joinRoom(otherHostIdentity);
+  const other = await connect(t, otherGuestIdentity, true);
+  assert.deepEqual(await nextMessage(otherHost), { type: 'peer-connected', peerId: otherGuestIdentity.peerId });
+
+  const firstOffer = { type: 'offer', peerId: firstIdentity.peerId, payload: { sdp: 'first guest' } };
+  const secondOffer = { type: 'offer', peerId: secondIdentity.peerId, payload: { sdp: 'second guest' } };
+  const otherOffer = { type: 'offer', peerId: otherGuestIdentity.peerId, payload: { sdp: 'other room' } };
+  send(host, otherOffer);
+  await expectError(host, 'peer-unavailable', otherGuestIdentity.peerId);
+  send(host, { type: 'offer', payload: { sdp: 'no destination' } });
+  await expectError(host, 'invalid-peer-id');
+  send(host, secondOffer);
+  send(host, firstOffer);
+  send(otherHost, otherOffer);
+  assert.deepEqual(await nextMessage(first), firstOffer);
+  assert.deepEqual(await nextMessage(second), secondOffer);
+  assert.deepEqual(await nextMessage(other), otherOffer);
+
+  const firstAnswer = { type: 'answer', peerId: firstIdentity.peerId, payload: { sdp: 'first answer' } };
+  send(first, { ...firstAnswer, peerId: secondIdentity.peerId });
+  assert.deepEqual(await nextMessage(host), firstAnswer);
+  const secondIce = { type: 'ice-candidate', peerId: secondIdentity.peerId, payload: { candidate: 'second ICE' } };
+  send(second, { type: secondIce.type, payload: secondIce.payload });
+  assert.deepEqual(await nextMessage(host), secondIce);
+  send(second, { type: 'release-peer', peerId: firstIdentity.peerId });
+  await expectError(second, 'forbidden-type');
+
+  host.socket.close();
+  assert.deepEqual(await nextMessage(first), { type: 'peer-disconnected', peerId: firstIdentity.peerId });
+  assert.deepEqual(await nextMessage(second), { type: 'peer-disconnected', peerId: secondIdentity.peerId });
+  const reconnectedHost = await connect(t, hostIdentity, true);
+  assert.deepEqual(await nextMessage(reconnectedHost), { type: 'peer-connected', peerId: firstIdentity.peerId });
+  assert.deepEqual(await nextMessage(reconnectedHost), { type: 'peer-connected', peerId: secondIdentity.peerId });
+  assert.deepEqual(await nextMessage(first), { type: 'peer-connected', peerId: firstIdentity.peerId });
+  assert.deepEqual(await nextMessage(second), { type: 'peer-connected', peerId: secondIdentity.peerId });
+});
+
+test('detaching keeps the guest slot but permits additional guests up to capacity', { timeout }, async (t) => {
+  const identity = await createRoom(2);
+  const lookup = async () => (await listRooms()).find((room) => room.code === identity.code);
+  assert.equal(await lookup(), undefined);
+  const joinPath = `/rooms/${identity.code}/join`;
+  const offline = await request(joinPath, 'POST');
+  assert.equal(offline.status, 409);
+  assert.deepEqual(await offline.json(), { error: 'host-offline' });
+
+  const host = await connect(t, identity, false);
+  const listed = { code: identity.code, hostConnected: true, maxGuests: 2, guestCount: 0 };
+  assert.deepEqual(await lookup(), listed);
+  const firstIdentity = await joinRoom(identity);
+  const first = await connect(t, firstIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: firstIdentity.peerId });
+  const firstClosed = once(first.socket, 'close');
+  send(first, { type: 'detach-signaling' });
+  assert.deepEqual(await nextMessage(first), { type: 'signaling-detached', peerId: firstIdentity.peerId });
+  assert.equal((await firstClosed)[0], 1000);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-signaling-detached', peerId: firstIdentity.peerId });
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+
+  const secondIdentity = await joinRoom(identity);
+  assert.equal(await lookup(), undefined, 'an HTTP reservation counts against capacity before its socket opens');
+  const second = await connect(t, secondIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: secondIdentity.peerId });
+  const full = await request(joinPath, 'POST');
+  assert.equal(full.status, 409);
+  assert.deepEqual(await full.json(), { error: 'room-full' });
+  second.socket.close();
+  assert.deepEqual(await nextMessage(host), { type: 'peer-disconnected', peerId: secondIdentity.peerId });
+  assert.equal(await lookup(), undefined, 'an ordinary close leaves the reservation intact');
+
+  send(host, { type: 'release-peer', peerId: firstIdentity.peerId });
+  assert.deepEqual(await nextMessage(host), { type: 'peer-released', peerId: firstIdentity.peerId });
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+  const revoked = openSocket(t, firstIdentity.token);
+  await assert.rejects(once(revoked, 'open'), /Unexpected server response: 401/);
+  const replacementIdentity = await joinRoom(identity);
+  const replacement = await connect(t, replacementIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: replacementIdentity.peerId });
+
+  const reconnected = await connect(t, secondIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: secondIdentity.peerId });
+  send(host, { type: 'release-peer', peerId: secondIdentity.peerId });
+  assert.deepEqual(await nextMessage(host), { type: 'peer-released', peerId: secondIdentity.peerId });
+  assert.deepEqual(await nextMessage(reconnected), { type: 'peer-disconnected', peerId: secondIdentity.peerId });
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+
+  const offer = { type: 'offer', peerId: replacementIdentity.peerId, payload: { sdp: 'replacement guest' } };
+  send(host, offer);
+  assert.deepEqual(await nextMessage(replacement), offer);
+});
+
+test('invalid routed room capacities are rejected', { timeout }, async () => {
+  for (const query of ['0', '9', '2.5', '2&maxGuests=3']) {
+    const response = await request(`/rooms?maxGuests=${query}`, 'POST');
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'invalid-max-guests' });
+  }
 });

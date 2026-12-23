@@ -11,9 +11,11 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
 const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const joinPath = /^\/rooms\/([2-9A-HJ-NP-Z]{8})\/join$/i;
 const idleRoomLifetime = 10 * 60_000;
+const pendingGuestLifetime = 30_000;
 const heartbeatInterval = 15_000;
 const rateWindow = 60_000;
 const maxRooms = 1000;
+const maxGuestsPerRoom = 8;
 const maxRequestClients = 4096;
 const maxRoomRequestsPerWindow = 30;
 const maxMessagesPerWindow = 240;
@@ -25,33 +27,63 @@ const membersByToken = new Map();
 const requestRates = new Map();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: maxMessageBytes, perMessageDeflate: false });
 
-function addMember(room, role) {
+function addMember(room, role, now) {
   const token = randomBytes(32).toString('base64url');
-  const member = { room, role, token, socket: null };
-  room[role] = member;
+  if (role === 'host') {
+    room.host = { room, role, token, socket: null };
+    membersByToken.set(token, room.host);
+    return room.host;
+  }
+
+  let peerId;
+  do {
+    peerId = randomBytes(12).toString('base64url');
+  } while (room.guests.has(peerId));
+  const member = {
+    room, role, token, peerId, socket: null, detached: false,
+    pendingUntil: room.routed ? now + pendingGuestLifetime : 0,
+  };
+  room.guests.set(peerId, member);
   membersByToken.set(token, member);
   return member;
 }
 
+function releaseGuest(guest) {
+  guest.room.guests.delete(guest.peerId);
+  membersByToken.delete(guest.token);
+}
+
+function hasRoomSocket(room) {
+  if (room.host.socket) return true;
+  for (const guest of room.guests.values()) {
+    if (guest.socket) return true;
+  }
+  return false;
+}
+
 function findRoom(code, now) {
   const room = rooms.get(code);
-  if (!room || room.host.socket || room.guest?.socket || room.expiresAt > now) return room;
+  if (!room) return undefined;
+  for (const guest of room.guests.values()) {
+    if (guest.pendingUntil && guest.pendingUntil <= now) releaseGuest(guest);
+  }
+  if (room.expiresAt > now || hasRoomSocket(room)) return room;
 
   rooms.delete(code);
   membersByToken.delete(room.host.token);
-  if (room.guest) membersByToken.delete(room.guest.token);
+  for (const guest of room.guests.values()) membersByToken.delete(guest.token);
   return undefined;
 }
 
-function createRoom(now) {
+function createRoom(now, maxGuests, routed) {
   let code;
   do {
     code = Array.from(randomBytes(8), (byte) => alphabet[byte & 31]).join('');
   } while (rooms.has(code));
 
-  const room = { code, host: null, guest: null, expiresAt: now + idleRoomLifetime };
+  const room = { code, host: null, guests: new Map(), maxGuests, routed, expiresAt: now + idleRoomLifetime };
   rooms.set(code, room);
-  return addMember(room, 'host');
+  return addMember(room, 'host', now);
 }
 
 function urlFor(request) {
@@ -87,7 +119,8 @@ function allowRoomRequest(request, now) {
 }
 
 const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000 }, (request, response) => {
-  const path = urlFor(request)?.pathname;
+  const url = urlFor(request);
+  const path = url?.pathname;
   if (request.method === 'GET' && path === '/healthz') {
     return reply(response, 200, { status: 'ok' });
   }
@@ -96,9 +129,13 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
     const availableRooms = [];
     for (const code of rooms.keys()) {
       const room = findRoom(code, now);
-      if (!room || room.guest) continue;
+      if (!room || room.guests.size >= room.maxGuests) continue;
       const hostConnected = room.host.socket?.readyState === WebSocket.OPEN;
-      availableRooms.push({ code, hostConnected });
+      if (room.routed) {
+        if (hostConnected) availableRooms.push({ code, hostConnected, maxGuests: room.maxGuests, guestCount: room.guests.size });
+      } else {
+        availableRooms.push({ code, hostConnected });
+      }
     }
     return reply(response, 200, { rooms: availableRooms });
   }
@@ -114,18 +151,31 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
   if (!allowRoomRequest(request, now)) return reply(response, 429, { error: 'rate-limited' });
 
   if (!join) {
+    const capacities = url.searchParams.getAll('maxGuests');
+    const routed = capacities.length !== 0;
+    const maxGuests = routed ? Number(capacities[0]) : 1;
+    if (routed && (capacities.length !== 1 || !/^[1-9]\d*$/.test(capacities[0]) || maxGuests > maxGuestsPerRoom)) {
+      return reply(response, 400, { error: 'invalid-max-guests' });
+    }
     if (rooms.size >= maxRooms) return reply(response, 503, { error: 'capacity-reached' });
-    const host = createRoom(now);
-    return reply(response, 201, { code: host.room.code, role: host.role, token: host.token });
+    const host = createRoom(now, maxGuests, routed);
+    const identity = { code: host.room.code, role: host.role, token: host.token };
+    if (routed) identity.maxGuests = maxGuests;
+    return reply(response, 201, identity);
   }
 
   const room = findRoom(join[1].toUpperCase(), now);
   if (!room) return reply(response, 404, { error: 'room-not-found' });
-  if (room.guest) return reply(response, 409, { error: 'room-full' });
+  if (room.guests.size >= room.maxGuests) return reply(response, 409, { error: 'room-full' });
+  if (room.routed && room.host.socket?.readyState !== WebSocket.OPEN) {
+    return reply(response, 409, { error: 'host-offline' });
+  }
 
   room.expiresAt = now + idleRoomLifetime;
-  const guest = addMember(room, 'guest');
-  return reply(response, 200, { code: room.code, role: guest.role, token: guest.token });
+  const guest = addMember(room, 'guest', now);
+  const identity = { code: room.code, role: guest.role, token: guest.token };
+  if (room.routed) identity.peerId = guest.peerId;
+  return reply(response, 200, identity);
 });
 
 function rejectUpgrade(socket, status) {
@@ -134,8 +184,8 @@ function rejectUpgrade(socket, status) {
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
-function opposite(member) {
-  return member.role === 'host' ? member.room.guest : member.room.host;
+function firstGuest(room) {
+  return room.guests.values().next().value;
 }
 
 function send(socket, message) {
@@ -152,8 +202,32 @@ function sendJson(socket, json) {
   return true;
 }
 
-function signalError(socket, code, message) {
-  send(socket, { type: 'error', code, message });
+function signalError(socket, code, message, peerId) {
+  send(socket, { type: 'error', code, message, peerId });
+}
+
+function isPeerId(peerId) {
+  return typeof peerId === 'string' && /^[A-Za-z0-9_-]{16}$/.test(peerId);
+}
+
+function handleRoomControl(member, socket, type, peerId) {
+  if (type === 'detach-signaling') {
+    if (member.role !== 'guest') return signalError(socket, 'forbidden-type', 'Only guests can detach signaling.');
+    member.detached = true;
+    send(socket, { type: 'signaling-detached', peerId: member.peerId });
+    socket.close(1000, 'Signaling detached');
+    return;
+  }
+
+  if (member.role !== 'host') return signalError(socket, 'forbidden-type', 'Only the host can release a guest.');
+  if (!isPeerId(peerId)) return signalError(socket, 'invalid-peer-id', 'Specify a valid peerId.');
+  const guest = member.room.guests.get(peerId);
+  if (guest) {
+    releaseGuest(guest);
+    send(guest.socket, { type: 'peer-disconnected', peerId });
+    guest.socket?.close(1000, 'Guest slot released');
+  }
+  send(socket, { type: 'peer-released', peerId });
 }
 
 function forwardSignal(member, socket, data, isBinary) {
@@ -166,31 +240,92 @@ function forwardSignal(member, socket, data, isBinary) {
     return signalError(socket, 'invalid-message', 'Send the signal as JSON text.');
   }
 
-  const { type, payload } = message ?? {};
+  const { type, payload, peerId: targetId } = message ?? {};
+  const { room, role } = member;
+  if (room.routed && (type === 'detach-signaling' || type === 'release-peer')) {
+    return handleRoomControl(member, socket, type, targetId);
+  }
   if (!['offer', 'answer', 'ice-candidate'].includes(type) || !payload ||
       typeof payload !== 'object' || Array.isArray(payload)) {
     return signalError(socket, 'invalid-message', 'Send offer, answer, or ice-candidate with an object payload.');
   }
-  if ((type === 'offer' && member.role !== 'host') || (type === 'answer' && member.role !== 'guest')) {
+  if ((type === 'offer' && role !== 'host') || (type === 'answer' && role !== 'guest')) {
     return signalError(socket, 'forbidden-type', 'The host sends offers and the guest sends answers.');
   }
+  if (room.routed && role === 'host' && !isPeerId(targetId)) {
+    return signalError(socket, 'invalid-peer-id', 'Specify a valid peerId.');
+  }
+
+  const target = role === 'guest' ? room.host : room.routed ? room.guests.get(targetId) : firstGuest(room);
+  const peerId = room.routed ? (role === 'guest' ? member.peerId : targetId) : undefined;
 
   let json;
   try {
-    json = JSON.stringify({ type, payload });
+    json = JSON.stringify({ type, payload, peerId });
   } catch {
     return signalError(socket, 'invalid-message', 'The signal payload is nested too deeply.');
   }
-  if (!sendJson(opposite(member)?.socket, json)) {
-    signalError(socket, 'peer-unavailable', 'Wait for the other player to connect.');
+  if (!sendJson(target?.socket, json)) {
+    signalError(socket, 'peer-unavailable', 'Wait for the other player to connect.', peerId);
+  }
+}
+
+function notifyConnection(member, socket) {
+  const { room, role, peerId } = member;
+  if (!room.routed) {
+    const peer = role === 'host' ? firstGuest(room) : room.host;
+    send(socket, { type: 'ready', role, peerConnected: peer?.socket?.readyState === WebSocket.OPEN });
+    send(peer?.socket, { type: 'peer-connected' });
+    return;
+  }
+
+  if (role === 'guest') {
+    send(socket, { type: 'ready', role, peerConnected: room.host.socket?.readyState === WebSocket.OPEN, peerId });
+    send(room.host.socket, { type: 'peer-connected', peerId });
+    return;
+  }
+
+  const attached = Array.from(room.guests.values()).filter((guest) => guest.socket?.readyState === WebSocket.OPEN);
+  send(socket, { type: 'ready', role, peerConnected: attached.length !== 0 });
+  for (const guest of attached) {
+    const connected = { type: 'peer-connected', peerId: guest.peerId };
+    send(socket, connected);
+    send(guest.socket, connected);
+  }
+}
+
+function notifyDisconnection(member, socket) {
+  if (member.socket !== socket) return;
+  member.socket = null;
+  const { room, role, peerId } = member;
+  if (!hasRoomSocket(room)) room.expiresAt = Date.now() + idleRoomLifetime;
+
+  if (!room.routed) {
+    const peer = role === 'host' ? firstGuest(room) : room.host;
+    send(peer?.socket, { type: 'peer-disconnected' });
+  } else if (role === 'host') {
+    for (const guest of room.guests.values()) {
+      send(guest.socket, { type: 'peer-disconnected', peerId: guest.peerId });
+    }
+  } else if (room.guests.get(peerId) === member) {
+    send(room.host.socket, { type: member.detached ? 'peer-signaling-detached' : 'peer-disconnected', peerId });
   }
 }
 
 function connectMember(member, socket) {
+  if (membersByToken.get(member.token) !== member || member.socket) {
+    socket.close(1008, 'Room slot unavailable');
+    return;
+  }
   member.socket = socket;
+  if (member.role === 'guest') {
+    member.pendingUntil = 0;
+    member.detached = false;
+  }
   socket.alive = true;
   let messageCount = 0;
   let rateResetAt = Date.now() + rateWindow;
+  const messageLimit = member.role === 'host' ? maxMessagesPerWindow * member.room.maxGuests : maxMessagesPerWindow;
 
   socket.on('error', () => socket.terminate());
   socket.on('pong', () => { socket.alive = true; });
@@ -202,22 +337,14 @@ function connectMember(member, socket) {
       rateResetAt = now + rateWindow;
     }
     messageCount += 1;
-    if (messageCount > maxMessagesPerWindow) {
+    if (messageCount > messageLimit) {
       socket.close(1008, 'Message rate exceeded');
       return;
     }
     forwardSignal(member, socket, data, isBinary);
   });
-  socket.on('close', () => {
-    member.socket = null;
-    const peer = opposite(member)?.socket;
-    if (!peer) member.room.expiresAt = Date.now() + idleRoomLifetime;
-    send(peer, { type: 'peer-disconnected' });
-  });
-
-  const peer = opposite(member)?.socket;
-  send(socket, { type: 'ready', role: member.role, peerConnected: peer?.readyState === WebSocket.OPEN });
-  send(peer, { type: 'peer-connected' });
+  socket.on('close', () => notifyDisconnection(member, socket));
+  notifyConnection(member, socket);
 }
 
 httpServer.on('upgrade', (request, socket, head) => {
@@ -226,7 +353,9 @@ httpServer.on('upgrade', (request, socket, head) => {
 
   const bearer = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(request.headers.authorization ?? '')?.[1];
   const member = membersByToken.get(bearer ?? url.searchParams.get('token'));
-  if (!member || !findRoom(member.room.code, Date.now())) return rejectUpgrade(socket, '401 Unauthorized');
+  if (!member || !findRoom(member.room.code, Date.now()) || membersByToken.get(member.token) !== member) {
+    return rejectUpgrade(socket, '401 Unauthorized');
+  }
   if (member.socket) return rejectUpgrade(socket, '409 Conflict');
 
   sockets.handleUpgrade(request, socket, head, (connection) => connectMember(member, connection));
