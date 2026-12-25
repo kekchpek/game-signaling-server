@@ -41,6 +41,12 @@ Routed rooms appear in the list while the host WebSocket is open and capacity re
 
 Room creation and join requests share a limit of 30 per IP address per minute. This limits how quickly guests behind one address can join. Unlimited rooms still depend on the host's network capacity and the resources available on the server.
 
+### Lobby settings in the room list
+
+Create an unlimited routed room with `POST /rooms?maxGuests=0&maxPlayers=8&requiresPassword=true` to publish a total player limit and a password requirement. Choose a whole-number `maxPlayers` from 1 through 10,000, including the host. The host response includes `"lobbySettings": true` when the service supports this option. The room list includes `maxPlayers` and `requiresPassword` for these rooms. The game host validates its limit and password on the game connection. The signaling service reserves transport slots used during that check and receives only the public password flag.
+
+Add an optional URL-encoded `roomName` to show a title in the room list. Use a trimmed, single-line name of 1–48 UTF-16 code units. Guests still join using the room's eight-character code.
+
 ## WebSocket protocol
 
 Connect to `wss://<domain>/signal` with `Authorization: Bearer <token>` if your WebSocket client supports custom headers. Browser clients can use `/signal?token=<token>`. Duplicate active connections for the same token are rejected with HTTP `409`.
@@ -63,6 +69,7 @@ The host sends an offer once both sockets are ready. The guest applies the offer
 - The host supplies `peerId` alongside `type` and `payload` when sending an offer or ICE candidate. The server routes guest messages to the host and sets the forwarded `peerId` from the authenticated guest token. Each signal forwarded to the guest also includes that guest's `peerId`.
 - After the data channel is ready, a guest can send `{"type":"detach-signaling"}`. The server sends the guest `signaling-detached`, closes only that guest's WebSocket, and sends the host `peer-signaling-detached` with its `peerId`. An ordinary guest WebSocket close sends the host `peer-disconnected` with the same ID. Both leave the guest slot reserved.
 - When the host ends a guest's game session, it sends `{"type":"release-peer","peerId":"<guest ID>"}`. The server revokes that guest's token, frees capacity, and replies `peer-released` with the ID. A still-open guest socket receives `peer-disconnected` before it closes.
+- After opting in to lobby settings, the host can update them with `{"type":"set-room-settings","payload":{"maxPlayers":8,"requiresPassword":false,"roomName":"Cell Block 12"}}`. The server validates the host role and fields, updates the room list and replies `room-settings-updated`. Updates that omit `roomName` keep its current value. The room keeps its published settings during signaling reconnects.
 - Each guest socket can send 240 signaling messages per minute. The host shares one socket across guests and gets a separate allowance of 240 messages per minute for each reserved guest. Messages with missing or unknown guest IDs share a single allowance. Exceeding an allowance closes the sender's socket with code `1008`.
 
 ## Railway

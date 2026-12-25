@@ -431,3 +431,121 @@ test('invalid routed room capacities are rejected', { timeout }, async () => {
     assert.deepEqual(await response.json(), { error: 'invalid-max-guests' });
   }
 });
+
+test('only the host can publish lobby settings and they survive signaling reconnect', { timeout }, async (t) => {
+  const created = await request('/rooms?maxGuests=0&maxPlayers=10000&requiresPassword=false', 'POST');
+  assert.equal(created.status, 201);
+  const identity = await created.json();
+  assert.equal(identity.lobbySettings, true);
+  let host = await connect(t, identity, false);
+  const lookup = async () => (await listRooms()).find((room) => room.code === identity.code);
+  const listed = {
+    code: identity.code, hostConnected: true, maxGuests: 0, unlimited: true,
+    guestCount: 0, maxPlayers: 10_000, requiresPassword: false,
+  };
+  assert.deepEqual(await lookup(), listed);
+
+  const guestIdentity = await joinRoom(identity);
+  const guest = await connect(t, guestIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: guestIdentity.peerId });
+  const update = { type: 'set-room-settings', payload: { maxPlayers: 1, requiresPassword: true } };
+  send(guest, update);
+  await expectError(guest, 'forbidden-type');
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+
+  for (const maxPlayers of [0, 10_001]) {
+    send(host, { ...update, payload: { ...update.payload, maxPlayers } });
+    await expectError(host, 'invalid-lobby-settings');
+  }
+  assert.deepEqual(await lookup(), { ...listed, guestCount: 1 });
+  send(host, { ...update, payload: { ...update.payload, password: 'private-test-value' } });
+  assert.deepEqual(await nextMessage(host), { type: 'room-settings-updated' });
+  const updated = { ...listed, ...update.payload, guestCount: 1 };
+  assert.deepEqual(await lookup(), updated);
+
+  // The host checks admission when each reserved guest establishes a game channel.
+  await joinRoom(identity);
+  assert.deepEqual(await lookup(), { ...updated, guestCount: 2 });
+  const closed = once(host.socket, 'close');
+  host.socket.close();
+  await closed;
+  assert.equal(await lookup(), undefined);
+  assert.deepEqual(await nextMessage(guest), { type: 'peer-disconnected', peerId: guestIdentity.peerId });
+  host = await connect(t, identity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: guestIdentity.peerId });
+  assert.deepEqual(await lookup(), { ...updated, guestCount: 2 });
+});
+
+test('optional lobby settings are validated during creation', { timeout }, async () => {
+  const hostOnly = await request('/rooms?maxGuests=0&maxPlayers=1&requiresPassword=true', 'POST');
+  assert.equal(hostOnly.status, 201);
+  assert.equal((await hostOnly.json()).lobbySettings, true);
+
+  for (const query of [
+    'maxGuests=0&maxPlayers=2',
+    'maxGuests=0&maxPlayers=0&requiresPassword=true',
+    'maxGuests=0&maxPlayers=10001&requiresPassword=true',
+    'maxGuests=0&maxPlayers=00&requiresPassword=false',
+    'maxGuests=3&maxPlayers=4&requiresPassword=false',
+    'maxGuests=0&maxPlayers=2&requiresPassword=0',
+    'maxGuests=0&maxPlayers=3&requiresPassword=false&requiresPassword=true',
+  ]) {
+    const response = await request(`/rooms?${query}`, 'POST');
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'invalid-lobby-settings' });
+  }
+});
+
+test('a host can publish and rename a room without changing its join code', { timeout }, async (t) => {
+  const roomName = 'Мастерская & #7 + 🔑';
+  const query = new URLSearchParams({ maxGuests: '0', maxPlayers: '8', requiresPassword: 'false', roomName });
+  const created = await request(`/rooms?${query}`, 'POST');
+  assert.equal(created.status, 201);
+  const identity = await created.json();
+  const host = await connect(t, identity, false);
+  const lookup = async () => (await listRooms()).find((room) => room.code === identity.code);
+  assert.equal((await lookup()).roomName, roomName);
+
+  const guestIdentity = await joinRoom(identity);
+  const guest = await connect(t, guestIdentity, true);
+  assert.deepEqual(await nextMessage(host), { type: 'peer-connected', peerId: guestIdentity.peerId });
+  const settings = { maxPlayers: 8, requiresPassword: false };
+  const update = (connection, name) => send(connection, { type: 'set-room-settings', payload: { ...settings, roomName: name } });
+  update(guest, 'Guest title');
+  await expectError(guest, 'forbidden-type');
+
+  for (const invalid of ['', ' leading space', 'trailing space ', 'line\nfeed', 'line\u2028separator', 'a'.repeat(49), '\uD800', null]) {
+    update(host, invalid);
+    await expectError(host, 'invalid-lobby-settings');
+  }
+  assert.equal((await lookup()).roomName, roomName);
+
+  const renamed = 'Renamed lobby';
+  update(host, renamed);
+  assert.deepEqual(await nextMessage(host), { type: 'room-settings-updated' });
+  assert.equal((await lookup()).roomName, renamed);
+  assert.equal((await joinRoom(identity)).code, identity.code);
+
+  send(host, { type: 'set-room-settings', payload: { ...settings, maxPlayers: 5 } });
+  assert.deepEqual(await nextMessage(host), { type: 'room-settings-updated' });
+  const listed = await lookup();
+  assert.equal(listed.roomName, renamed);
+  assert.equal(listed.maxPlayers, 5);
+
+  const closed = once(host.socket, 'close');
+  host.socket.close();
+  await closed;
+  assert.deepEqual(await nextMessage(guest), { type: 'peer-disconnected', peerId: guestIdentity.peerId });
+  await connect(t, identity, true);
+  assert.deepEqual(await lookup(), listed);
+});
+
+test('optional room names are validated during creation', { timeout }, async () => {
+  const settings = 'maxGuests=0&maxPlayers=8&requiresPassword=false';
+  for (const query of ['maxGuests=0&roomName=Test', `${settings}&roomName=`,
+    `${settings}&roomName=Test%0A`, `${settings}&roomName=One&roomName=Two`]) {
+    const response = await request(`/rooms?${query}`, 'POST');
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'invalid-lobby-settings' });
+  }
+});

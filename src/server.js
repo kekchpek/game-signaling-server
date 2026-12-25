@@ -20,6 +20,8 @@ const maxRoomRequestsPerWindow = 30;
 const maxMessagesPerWindow = 240;
 const maxMessageBytes = 64 * 1024;
 const maxPendingBytes = 256 * 1024;
+const maxLobbyPlayers = 10_000;
+const maxRoomNameLength = 48;
 
 const rooms = new Map();
 const membersByToken = new Map();
@@ -65,6 +67,18 @@ function capacityFields(room, role) {
   return { maxGuests: room.maxGuests };
 }
 
+function validLobbySettings(settings) {
+  return Number.isSafeInteger(settings?.maxPlayers) &&
+    settings.maxPlayers >= 1 && settings.maxPlayers <= maxLobbyPlayers &&
+    typeof settings.requiresPassword === 'boolean' &&
+    (settings.roomName === undefined || validRoomName(settings.roomName));
+}
+
+function validRoomName(name) {
+  return typeof name === 'string' && name.length >= 1 && name.length <= maxRoomNameLength &&
+    name.isWellFormed() && !/[\p{Cc}\u2028\u2029\uFEFF]/u.test(name) && name === name.trim();
+}
+
 function hasRoomSocket(room) {
   if (room.host.socket) return true;
   for (const guest of room.guests.values()) {
@@ -89,14 +103,15 @@ function findRoom(code, now) {
   return undefined;
 }
 
-function createRoom(now, maxGuests, routed) {
+function createRoom(now, maxGuests, routed, lobbySettings) {
   let code;
   do {
     code = Array.from(randomBytes(8), (byte) => alphabet[byte & 31]).join('');
   } while (rooms.has(code));
 
   const room = {
-    code, host: null, guests: new Map(), pendingGuests: new Set(), maxGuests, routed, expiresAt: now + idleRoomLifetime,
+    code, host: null, guests: new Map(), pendingGuests: new Set(), maxGuests, routed, lobbySettings,
+    expiresAt: now + idleRoomLifetime,
   };
   rooms.set(code, room);
   return addMember(room, 'host', now);
@@ -148,7 +163,9 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
       if (!room || isFull(room)) continue;
       const hostConnected = room.host.socket?.readyState === WebSocket.OPEN;
       if (room.routed) {
-        if (hostConnected) availableRooms.push({ code, hostConnected, ...capacityFields(room), guestCount: room.guests.size });
+        if (hostConnected) availableRooms.push({
+          code, hostConnected, ...capacityFields(room), guestCount: room.guests.size, ...room.lobbySettings,
+        });
       } else {
         availableRooms.push({ code, hostConnected });
       }
@@ -173,9 +190,24 @@ const httpServer = createServer({ headersTimeout: 10_000, requestTimeout: 10_000
     if (routed && (capacities.length !== 1 || !/^(?:0|[1-9]\d*)$/.test(capacities[0]) || !Number.isSafeInteger(maxGuests))) {
       return reply(response, 400, { error: 'invalid-max-guests' });
     }
+    const playerLimits = url.searchParams.getAll('maxPlayers');
+    const passwordFlags = url.searchParams.getAll('requiresPassword');
+    const roomNames = url.searchParams.getAll('roomName');
+    let lobbySettings;
+    if (playerLimits.length !== 0 || passwordFlags.length !== 0 || roomNames.length !== 0) {
+      lobbySettings = {
+        maxPlayers: Number(playerLimits[0]), requiresPassword: passwordFlags[0] === 'true', roomName: roomNames[0],
+      };
+      if (maxGuests !== 0 || playerLimits.length !== 1 || !/^[1-9]\d*$/.test(playerLimits[0]) ||
+          passwordFlags.length !== 1 || !['true', 'false'].includes(passwordFlags[0]) ||
+          roomNames.length > 1 || !validLobbySettings(lobbySettings)) {
+        return reply(response, 400, { error: 'invalid-lobby-settings' });
+      }
+    }
     if (rooms.size >= maxRooms) return reply(response, 503, { error: 'capacity-reached' });
-    const host = createRoom(now, maxGuests, routed);
+    const host = createRoom(now, maxGuests, routed, lobbySettings);
     const identity = { code: host.room.code, role: host.role, token: host.token, ...capacityFields(host.room, host.role) };
+    if (lobbySettings) identity.lobbySettings = true;
     return reply(response, 201, identity);
   }
 
@@ -245,6 +277,17 @@ function handleRoomControl(member, socket, type, peerId) {
   send(socket, { type: 'peer-released', peerId });
 }
 
+function updateLobbySettings(member, socket, settings) {
+  if (member.role !== 'host') return signalError(socket, 'forbidden-type', 'Only the host can publish lobby settings.');
+  const previous = member.room.lobbySettings;
+  if (!previous || !validLobbySettings(settings)) {
+    return signalError(socket, 'invalid-lobby-settings', 'Provide a valid player limit, password flag, and optional room name.');
+  }
+  const { maxPlayers, requiresPassword, roomName = previous.roomName } = settings;
+  member.room.lobbySettings = { maxPlayers, requiresPassword, roomName };
+  send(socket, { type: 'room-settings-updated' });
+}
+
 function allowSignal(bucket) {
   const now = Date.now();
   if (!bucket.signalRate || now >= bucket.signalRate.expiresAt) {
@@ -273,6 +316,7 @@ function forwardSignal(member, socket, data, isBinary) {
   if (room.routed && (type === 'detach-signaling' || type === 'release-peer')) {
     return handleRoomControl(member, socket, type, targetId);
   }
+  if (type === 'set-room-settings') return updateLobbySettings(member, socket, payload);
   if (!['offer', 'answer', 'ice-candidate'].includes(type) || !payload ||
       typeof payload !== 'object' || Array.isArray(payload)) {
     return signalError(socket, 'invalid-message', 'Send offer, answer, or ice-candidate with an object payload.');
